@@ -1780,7 +1780,7 @@ mod tests {
     };
     use crate::tcp::tcp_client::TcpClient;
     use bytes::Bytes;
-    use iggy_binary_protocol::batch::BatchHeader;
+    use iggy_binary_protocol::batch::{BatchHeader, decode_batch_slice};
     use iggy_binary_protocol::codes::{
         CREATE_STREAM_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STREAM_CODE, GET_TOPIC_CODE,
         LOGIN_REGISTER_CODE, SEND_MESSAGES_CODE,
@@ -2229,6 +2229,186 @@ mod tests {
         SendMessagesHeader::decode_from(&body[..u32::from_le_bytes(*metadata_length) as usize])
             .unwrap()
             .partitioning
+    }
+
+    /// Picks the partition that the first payload byte names.
+    #[derive(Debug)]
+    struct PartitionInPayload;
+
+    impl Partitioner for PartitionInPayload {
+        fn calculate_partition_id(
+            &self,
+            _: &Identifier,
+            _: &Identifier,
+            messages: &[IggyMessage],
+        ) -> Result<u32, IggyError> {
+            Ok(u32::from(messages[0].payload[0]))
+        }
+    }
+
+    /// Sends one message for partition 0 and one for partition 1 in separate calls, and returns
+    /// the payload of every sent message with the partition that its request named.
+    async fn sent_with_partitioner(
+        mode: impl FnOnce(IggyProducerBuilder) -> IggyProducerBuilder,
+    ) -> Vec<(WirePartitioning, Vec<u8>)> {
+        let (cluster, plain) = connected_producer().await;
+        let producer = mode(IggyProducerBuilder::new(
+            plain.core.client.clone(),
+            Identifier::numeric(1).unwrap(),
+            "stream".to_owned(),
+            Identifier::numeric(1).unwrap(),
+            "topic".to_owned(),
+            None,
+            Some(Arc::new(PartitionInPayload)),
+        ))
+        .build();
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [confirmation_on(0, 0), confirmation_on(1, 0)],
+        );
+
+        producer.send_one(message(&[0])).await.unwrap();
+        producer.send_one(message(&[1])).await.unwrap();
+        producer.shutdown().await;
+
+        sent_messages(&cluster)
+    }
+
+    fn sent_messages(cluster: &FakeCluster) -> Vec<(WirePartitioning, Vec<u8>)> {
+        cluster
+            .received(SEND_MESSAGES_CODE)
+            .iter()
+            .flat_map(|received| {
+                let partition = sent_partition(&received.body);
+                let (metadata_length, body) = received.body.split_first_chunk().unwrap();
+                let batch =
+                    decode_batch_slice(&body[u32::from_le_bytes(*metadata_length) as usize..])
+                        .unwrap();
+                batch
+                    .into_iter()
+                    .map(|message| (partition.clone(), message.payload.to_vec()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn each_message_on_its_partition() -> Vec<(WirePartitioning, Vec<u8>)> {
+        vec![
+            (WirePartitioning::PartitionId(0), vec![0]),
+            (WirePartitioning::PartitionId(1), vec![1]),
+        ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_partitioner_when_sending_directly_should_partition_each_send() {
+        let sent =
+            sent_with_partitioner(|builder| builder.direct(DirectConfig::builder().build())).await;
+
+        assert_eq!(sent, each_message_on_its_partition());
+    }
+
+    // TODO: The worker merges sends before the partitioner runs, so the partitioner sees one batch
+    // and picks one partition for all of them. Run the partitioner on each send before the merge.
+    #[tokio::test(start_paused = true)]
+    // #[ignore = "a background producer runs the partitioner once for all the sends that it merged"]
+    async fn given_a_partitioner_when_sending_in_background_should_partition_each_send() {
+        let sent = sent_with_partitioner(|builder| {
+            builder.background(
+                BackgroundConfig::builder()
+                    .batch_length(2)
+                    .batch_size(0)
+                    .linger_time(IggyDuration::new(Duration::from_secs(60)))
+                    .build(),
+            )
+        })
+        .await;
+
+        assert_eq!(sent, each_message_on_its_partition());
+    }
+
+    async fn sent_with_key_partitioning(
+        mode: impl FnOnce(IggyProducerBuilder) -> IggyProducerBuilder,
+    ) -> Vec<(WirePartitioning, Vec<u8>)> {
+        let (cluster, plain) = connected_producer().await;
+        cluster
+            .route
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .partitions_count = 2;
+        cluster.script(&endpoint(0), GET_TOPIC_CODE, [Answer::Body(topic_body(2))]);
+        let producer = mode(IggyProducerBuilder::new(
+            plain.core.client.clone(),
+            Identifier::numeric(1).unwrap(),
+            "stream".to_owned(),
+            Identifier::numeric(1).unwrap(),
+            "topic".to_owned(),
+            None,
+            None,
+        ))
+        .build();
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [
+                confirmation_on(0, 0),
+                confirmation_on(1, 0),
+                confirmation_on(0, 1),
+            ],
+        );
+
+        // With two partitions, the keys "a" and "b" hash to partitions 0 and 1 respectively.
+        for (key, payload) in [
+            ("a", b"first".as_slice()),
+            ("b", b"second".as_slice()),
+            ("a", b"third".as_slice()),
+        ] {
+            producer
+                .send_with_partitioning(
+                    vec![message(payload)],
+                    Some(Arc::new(Partitioning::messages_key_str(key).unwrap())),
+                )
+                .await
+                .unwrap();
+        }
+        producer.shutdown().await;
+
+        sent_messages(&cluster)
+    }
+
+    fn messages_on_their_key_partitions() -> Vec<(WirePartitioning, Vec<u8>)> {
+        vec![
+            (WirePartitioning::PartitionId(0), b"first".to_vec()),
+            (WirePartitioning::PartitionId(1), b"second".to_vec()),
+            (WirePartitioning::PartitionId(0), b"third".to_vec()),
+        ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_key_partitioning_when_sending_directly_should_partition_each_send() {
+        let sent =
+            sent_with_key_partitioning(|builder| builder.direct(DirectConfig::builder().build()))
+                .await;
+
+        assert_eq!(sent, messages_on_their_key_partitions());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_key_partitioning_when_sending_in_background_should_partition_each_send() {
+        let sent = sent_with_key_partitioning(|builder| {
+            builder.background(
+                BackgroundConfig::builder()
+                    .batch_length(3)
+                    .batch_size(0)
+                    .linger_time(IggyDuration::new(Duration::from_secs(60)))
+                    .build(),
+            )
+        })
+        .await;
+
+        assert_eq!(sent, messages_on_their_key_partitions());
     }
 
     fn sent_producer(body: &[u8]) -> Option<BatchProducer> {
