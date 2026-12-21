@@ -3220,4 +3220,5 @@ mod tests {
     }
 
     mod background;
+    mod producer_benchmark;
 }
