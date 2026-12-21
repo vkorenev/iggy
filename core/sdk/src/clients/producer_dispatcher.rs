@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::clients::producer::ProducerCoreBackend;
+use crate::clients::producer::{ProducerCoreBackend, Submission};
 use crate::clients::producer_config::{BackgroundConfig, BackpressureMode};
 use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
 use crate::clients::producer_sharding::{Destination, Shard, ShardMessage, ShardMessageWithPermit};
@@ -469,7 +469,7 @@ impl ProducerDispatcher {
         partitioning: Option<Arc<Partitioning>>,
     ) -> Result<(), IggyError> {
         let topic_order = Arc::new(Destination::new(Arc::clone(&stream), Arc::clone(&topic)));
-        self.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
+        self.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning, None)
             .await
     }
 
@@ -482,6 +482,7 @@ impl ProducerDispatcher {
         stream: Arc<Identifier>,
         topic: Arc<Identifier>,
         partitioning: Option<Arc<Partitioning>>,
+        submission: Option<Submission>,
     ) -> Result<(), IggyError> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(IggyError::ProducerClosed);
@@ -548,11 +549,10 @@ impl ProducerDispatcher {
         let shard = &self.shards[shard_ix];
 
         shard
-            .send(ShardMessageWithPermit::in_order_of(
-                topic_order,
-                shard_message,
-                bytes_permit,
-            ))
+            .send(
+                ShardMessageWithPermit::in_order_of(topic_order, shard_message, bytes_permit)
+                    .with_submission(submission),
+            )
             .await
     }
 

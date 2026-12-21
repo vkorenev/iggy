@@ -21,7 +21,7 @@ use super::*;
 use crate::clients::producer_sharding::ShardMessage;
 use crate::http::scripted_server::{Reply, ScriptedServer};
 use futures::future::join_all;
-use iggy_common::{SendMessagesResponse, calculate_32};
+use iggy_common::{IggyByteSize, SendMessagesResponse, calculate_32};
 use std::collections::HashSet;
 
 fn partitioned_producer(
@@ -1962,4 +1962,94 @@ fn two_partitions(cluster: &FakeCluster) {
         GET_TOPIC_CODE,
         std::iter::repeat_with(|| Answer::Body(topic_body(2))).take(REFUSALS),
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_mixed_submissions_when_shutdown_flushes_should_confirm_each_receipt_at_its_offset() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .batch_length(10)
+                .linger_time(IggyDuration::new_from_secs(60))
+                .build(),
+        )
+        .build();
+    cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation(100)]);
+    let route = || Partitioning::partition_id(0);
+    producer
+        .send_with_partitioning(vec![message(b"x")], Some(Arc::new(route())))
+        .await
+        .unwrap();
+    let first = producer
+        .submit(vec![message(b"a"), message(b"b")], route())
+        .await
+        .unwrap();
+    producer
+        .send_with_partitioning(vec![message(b"y")], Some(Arc::new(route())))
+        .await
+        .unwrap();
+    drop(producer.submit(vec![message(b"c")], route()).await.unwrap());
+    let last = producer.submit(vec![message(b"d")], route()).await.unwrap();
+    producer.shutdown().await;
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
+    assert_eq!(last.await.unwrap().confirmations[0].base_offset, 105);
+    assert_eq!(first.await.unwrap().confirmations[0].base_offset, 101);
+}
+
+#[tokio::test]
+async fn given_invalid_submissions_when_admitting_should_reject_without_writing() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .background(
+            BackgroundConfig::builder()
+                .max_buffer_size(IggyByteSize::from(1))
+                .build(),
+        )
+        .build();
+    let route = || Partitioning::partition_id(0);
+    assert!(matches!(
+        plain.submit(vec![message(b"a")], route()).await,
+        Err(IggyError::InvalidConfiguration)
+    ));
+    assert!(matches!(
+        producer.submit(vec![], route()).await,
+        Err(IggyError::InvalidMessagesCount)
+    ));
+    assert!(matches!(
+        producer.submit(vec![message(b"large")], route()).await,
+        Err(IggyError::BackgroundSendBufferOverflow)
+    ));
+    producer.shutdown().await;
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_held_write_when_submitting_again_should_admit_before_either_receipt_is_polled() {
+    let (cluster, plain) = connected_producer().await;
+    let producer = background_builder(plain.core.client.clone())
+        .background(BackgroundConfig::builder().batch_length(1).build())
+        .build();
+    cluster.script(
+        &endpoint(0),
+        SEND_MESSAGES_CODE,
+        [confirmation(17), confirmation(18)],
+    );
+    cluster.hold(SEND_MESSAGES_CODE);
+    let route = || Partitioning::partition_id(0);
+    let mut first = producer.submit(vec![message(b"a")], route()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while cluster.count(SEND_MESSAGES_CODE) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = producer.submit(vec![message(b"b")], route()).await.unwrap();
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_eq!(cluster.count(SEND_MESSAGES_CODE), 1);
+    cluster.release(SEND_MESSAGES_CODE);
+    assert_eq!(second.await.unwrap().confirmations[0].base_offset, 18);
+    assert_eq!(first.await.unwrap().confirmations[0].base_offset, 17);
+    producer.shutdown().await;
 }

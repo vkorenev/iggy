@@ -903,8 +903,9 @@ pub enum IggyError {
     /// so that the SDK error tables keep their meaning.
     #[error("Background send buffer is full")]
     BackgroundSendBufferFull = 4053,
-    /// The server and the Rust SDK do not return it. The code stays assigned,
-    /// so that the SDK error tables keep their meaning.
+    /// The background worker stopped before it reported the outcome of an
+    /// accepted submission. The messages may have been written, so sending them
+    /// again can create duplicates.
     #[error("Background worker disconnected")]
     BackgroundWorkerDisconnected = 4054,
     /// A batch does not fit the buffer of the background producer: it is larger

@@ -38,7 +38,7 @@ pub use crate::clients::geo_consumer::{
     GeoOrigin, GeoRead, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
 };
 pub use crate::clients::geo_consumer_builder::IggyGeoConsumerBuilder;
-pub use crate::clients::producer::IggyProducer;
+pub use crate::clients::producer::{DeliveryReceipt, IggyProducer};
 pub use crate::clients::producer_builder::IggyProducerBuilder;
 pub use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
 pub use crate::clients::producer_sharding::{BalancedSharding, OrderedSharding, Sharding};

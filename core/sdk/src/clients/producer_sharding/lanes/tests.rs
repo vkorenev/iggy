@@ -22,8 +22,8 @@
 
 use super::MAX_REROUTES;
 use crate::clients::producer::{
-    PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget, error_with_messages,
-    no_confirmations,
+    DeliveryReceipt, PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget,
+    Submission, error_with_messages, no_confirmations,
 };
 use crate::clients::producer_config::BackgroundConfig;
 use crate::clients::producer_error_callback::ErrorCtx;
@@ -33,7 +33,7 @@ use crate::clients::producer_sharding::{
 use bytes::Bytes;
 use iggy_common::{
     Identifier, IggyByteSize, IggyDuration, IggyError, IggyMessage, Partitioning, PartitioningKind,
-    SendMessagesResponse,
+    SendMessagesConfirmationResponse, SendMessagesResponse,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -220,7 +220,14 @@ impl ProducerCoreBackend for GatedBackend {
             return Err(error.into());
         }
         self.record("end", &lane, batch.messages());
-        Ok(no_confirmations())
+        Ok(SendMessagesResponse {
+            confirmations: vec![SendMessagesConfirmationResponse {
+                stream_id: 1,
+                topic_id: 1,
+                partition_id,
+                base_offset: 100,
+            }],
+        })
     }
 
     fn end_write_retries(&self) {
@@ -715,9 +722,8 @@ async fn given_merged_batches_whose_partition_is_gone_when_they_move_should_keep
 
     send(&shard, "a", Some(key("a"))).await;
     wait_for(&backend, "start p1 a").await;
-    for payload in ["b", "c"] {
-        send(&shard, payload, Some(key("a"))).await;
-    }
+    let first = track(&shard, "b", key("a")).await;
+    let last = track(&shard, "c", key("a")).await;
     wait_for_asks(&backend, 3).await;
     backend.release(1);
     wait_for(&backend, "start p1 bc").await;
@@ -727,6 +733,10 @@ async fn given_merged_batches_whose_partition_is_gone_when_they_move_should_keep
     wait_for(&backend, "end p0 bc").await;
     stop(shard, &stop_tx).await;
 
+    let confirmation = &last.await.unwrap().confirmations[0];
+    assert_eq!(confirmation.partition_id, 0);
+    assert_eq!(confirmation.base_offset, 101);
+    assert_eq!(first.await.unwrap().confirmations[0].base_offset, 100);
     assert_eq!(
         backend.events(),
         [
@@ -802,8 +812,9 @@ async fn given_batches_behind_a_refusing_partition_when_the_worker_stops_should_
     let backend = Arc::new(backend);
     let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
 
+    let mut receipts = Vec::new();
     for payload in ["a", "b", "c"] {
-        send(&shard, payload, Some(Partitioning::partition_id(0))).await;
+        receipts.push(track(&shard, payload, Partitioning::partition_id(0)).await);
     }
     send(&shard, "x", Some(Partitioning::partition_id(1))).await;
     wait_for(&backend, "end p1 x").await;
@@ -815,6 +826,11 @@ async fn given_batches_behind_a_refusing_partition_when_the_worker_stops_should_
         .expect("the batches behind the refusal need no write")
         .unwrap();
 
+    for receipt in receipts {
+        assert!(
+            matches!(receipt.await, Err(IggyError::ProducerSendFailed { cause, uncertain: 0, .. }) if matches!(*cause, IggyError::TransientNotAccepted))
+        );
+    }
     let refused = |payload: &'static str| {
         (
             Bytes::from_static(payload.as_bytes()),
@@ -1152,4 +1168,63 @@ async fn given_many_keys_of_one_unanswered_partition_when_it_answers_should_writ
         backend.asks.load(Ordering::SeqCst),
         u32::try_from(BATCHES).unwrap()
     );
+}
+
+async fn track(
+    shard: &Shard,
+    payload: &'static str,
+    partitioning: Partitioning,
+) -> DeliveryReceipt {
+    let batch = batch(Identifier::numeric(1).unwrap(), payload, Some(partitioning));
+    let (submission, receipt) = Submission::new(1);
+    shard
+        .send(ShardMessageWithPermit::new(batch, None).with_submission(Some(submission)))
+        .await
+        .unwrap();
+    receipt
+}
+
+#[tokio::test]
+async fn given_pending_receipts_when_another_partition_writes_should_complete_independently() {
+    let backend = Arc::new(GatedBackend::new(2, &[0]));
+    let (shard, stop_tx) = worker(&backend, 1024);
+    let route = || Partitioning::partition_id(0);
+    let mut first = track(&shard, "a", route()).await;
+    wait_for(&backend, "start p0 a").await;
+    let second = track(&shard, "b", route()).await;
+    send(&shard, "c", Some(route())).await;
+    let last = track(&shard, "d", route()).await;
+    let other = track(&shard, "e", Partitioning::partition_id(1)).await;
+    assert_eq!(
+        timeout(WAIT_MAX, other)
+            .await
+            .unwrap()
+            .unwrap()
+            .confirmations[0]
+            .partition_id,
+        1
+    );
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(!backend.events().contains(&"start p0 bcd".to_owned()));
+    backend.release(0);
+    backend.release(0);
+    stop(shard, &stop_tx).await;
+    assert_eq!(last.await.unwrap().confirmations[0].base_offset, 102);
+    assert_eq!(second.await.unwrap().confirmations[0].base_offset, 100);
+    first.await.unwrap();
+    assert!(backend.events().contains(&"start p0 bcd".to_owned()));
+}
+
+#[tokio::test]
+async fn given_receipts_when_lookup_fails_or_offsets_are_absent_should_report_the_outcome() {
+    let backend = Arc::new(GatedBackend::new(1, &[]));
+    let (shard, stop_tx, failed) = reporting_worker(&backend, 0);
+    let refused = track(&shard, "a", key("refused")).await;
+    let alone = track(&shard, "b", Partitioning::balanced()).await;
+    stop(shard, &stop_tx).await;
+    assert!(
+        matches!(refused.await, Err(IggyError::ProducerSendFailed { cause, uncertain: 0, .. }) if matches!(*cause, IggyError::InvalidCommand))
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(alone.await.unwrap(), no_confirmations());
 }

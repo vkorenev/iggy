@@ -26,7 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::task::JoinHandle;
 use tracing::{debug, error};
 
-use crate::clients::producer::ProducerCoreBackend;
+use crate::clients::producer::{ProducerCoreBackend, Submission};
 use crate::clients::producer_config::BackgroundConfig;
 use crate::clients::producer_error_callback::ErrorCtx;
 use lanes::PartitionLanes;
@@ -193,6 +193,7 @@ pub struct ShardMessageWithPermit {
     lineage: Option<BinaryOperationLineage>,
     bytes_permit: Option<OwnedSemaphorePermit>,
     merged_bytes_permits: Vec<OwnedSemaphorePermit>,
+    submissions: Vec<Submission>,
 }
 
 impl ShardMessageWithPermit {
@@ -228,7 +229,15 @@ impl ShardMessageWithPermit {
             lineage: binary_operation_lineage(),
             bytes_permit,
             merged_bytes_permits: Vec::new(),
+            submissions: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_submission(mut self, submission: Option<Submission>) -> Self {
+        if let Some(submission) = submission {
+            self.submissions.push(submission);
+        }
+        self
     }
 
     /// Whether one request can carry both batches, whatever their size.
@@ -248,6 +257,12 @@ impl ShardMessageWithPermit {
     }
 
     fn merge(&mut self, other: Self) {
+        let preceding = self.inner.messages.len();
+        self.submissions
+            .extend(other.submissions.into_iter().map(|mut submission| {
+                submission.start += preceding;
+                submission
+            }));
         self.inner.messages.extend(other.inner.messages);
         self.size_bytes += other.size_bytes;
         // Tokio stores a merged permit count in a u32, so retain permits separately to avoid
@@ -487,6 +502,21 @@ mod tests {
             .await
             .unwrap();
         ShardMessageWithPermit::new(message, Some(permit))
+    }
+
+    #[tokio::test]
+    async fn given_tracked_sends_when_merging_should_preserve_submission_offsets() {
+        let budget = Arc::new(Semaphore::new(10_000));
+        let mut first = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
+        let second = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
+        let (left, _left_receipt) = Submission::new(1);
+        let (right, _right_receipt) = Submission::new(1);
+        first = first.with_submission(Some(left));
+
+        first.merge(second.with_submission(Some(right)));
+        assert_eq!(first.submissions.len(), 2);
+        assert_eq!(first.submissions[0].start, 0);
+        assert_eq!(first.submissions[1].start, 1);
     }
 
     #[tokio::test]

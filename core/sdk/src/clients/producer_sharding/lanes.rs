@@ -19,7 +19,8 @@ mod topic;
 
 use super::{Destination, ShardMessage, ShardMessageWithPermit};
 use crate::clients::producer::{
-    PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget, error_with_messages,
+    PartitionBatch, PartitionSendError, ProducerCoreBackend, SendTarget, Submission,
+    error_with_messages,
 };
 use crate::clients::producer_error_callback::ErrorCtx;
 use futures::FutureExt;
@@ -245,6 +246,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             Err(error) => {
                 lanes.discard(numbered.seq);
                 self.queued -= 1;
+                Submission::fail(numbered.batch.submissions, &error);
                 report_failure(error, &numbered.batch.inner, &self.err_sender).await;
             }
         }
@@ -287,6 +289,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                 for Numbered { mut batch, .. } in batches {
                     let messages = std::mem::take(&mut batch.inner.messages);
                     let error = error_with_messages(error.clone(), messages);
+                    Submission::fail(batch.submissions, &error);
                     report_failure(error, &batch.inner, &self.err_sender).await;
                 }
             }
@@ -350,6 +353,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                 let end = if let Some(error) = refusal {
                     for Numbered { mut batch, .. } in batches {
                         let error = fail_unsent(&*core, &mut batch, error.clone()).await;
+                        Submission::fail(batch.submissions, &error);
                         report_failure(error, &batch.inner, &err_sender).await;
                     }
                     WriteEnd::Done
@@ -413,13 +417,12 @@ async fn write<C: ProducerCoreBackend>(
     start: Start,
     err_sender: &flume::Sender<ErrorCtx>,
 ) -> WriteEnd {
-    let lengths_behind: Vec<usize> = batches
-        .iter()
-        .skip(1)
-        .map(|numbered| numbered.batch.inner.messages.len())
-        .collect();
+    let mut starts = Vec::with_capacity(batches.len().saturating_sub(1));
     let mut messages = Vec::new();
-    for numbered in &mut batches {
+    for (index, numbered) in batches.iter_mut().enumerate() {
+        if index > 0 {
+            starts.push(messages.len());
+        }
         if messages.is_empty() {
             messages = std::mem::take(&mut numbered.batch.inner.messages);
         } else {
@@ -450,19 +453,24 @@ async fn write<C: ProducerCoreBackend>(
     })
     .await;
     match result {
-        Ok(_) => WriteEnd::Done,
+        Ok(response) => {
+            for submission in submissions(&mut batches, starts) {
+                submission.confirm(&response);
+            }
+            WriteEnd::Done
+        }
         Err(PartitionSendError::Failed(error)) => {
             let next = next_failure(&error);
-            report_failure(error, &first.inner, err_sender).await;
+            Submission::fail(submissions(&mut batches, starts), &error);
+            report_failure(error, &batches[0].batch.inner, err_sender).await;
             next.map_or(WriteEnd::Done, WriteEnd::Refused)
         }
         Err(PartitionSendError::Missing { batch, error }) => {
             let (mut unwritten, transforms) = batch.into_parts();
             let mut behind = batches.iter_mut();
             let oldest = behind.next();
-            for (numbered, length) in behind.zip(lengths_behind).rev() {
-                let kept = unwritten.len().saturating_sub(length);
-                numbered.batch.inner.messages = unwritten.split_off(kept);
+            for (numbered, kept) in behind.zip(starts).rev() {
+                numbered.batch.inner.messages = unwritten.split_off(kept.min(unwritten.len()));
                 numbered.batch.transforms = transforms;
             }
             if let Some(numbered) = oldest {
@@ -472,6 +480,24 @@ async fn write<C: ProducerCoreBackend>(
             WriteEnd::Missing { batches, error }
         }
     }
+}
+
+// Only translate batch-local indices after a terminal result. A missing partition
+// can split this request back into batches with different destinations.
+fn submissions(batches: &mut [Numbered], starts: Vec<usize>) -> impl Iterator<Item = Submission> {
+    batches
+        .iter_mut()
+        .zip(std::iter::once(0).chain(starts))
+        .flat_map(|(numbered, base)| {
+            numbered
+                .batch
+                .submissions
+                .drain(..)
+                .map(move |mut submission| {
+                    submission.start += base;
+                    submission
+                })
+        })
 }
 
 /// What a write right after one that failed with `error` fails with, or `None` when the failure

@@ -54,6 +54,9 @@ use tracing::{error, info, trace};
 #[cfg(test)]
 use mockall::automock;
 
+pub use delivery::DeliveryReceipt;
+pub(crate) use delivery::Submission;
+mod delivery;
 mod last_refusals;
 mod send_targets;
 mod topic_orders;
@@ -1676,6 +1679,51 @@ impl IggyProducer {
         .await
     }
 
+    /// Queues one background submission. The receipt returns a [`SendMessagesResponse`]
+    /// with the submission's first offset or an empty confirmation list when no offset
+    /// is available. The error callback still observes failed writes. Stop submitting
+    /// before shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidConfiguration` for direct mode or a custom partitioner,
+    /// `InvalidMessagesCount` for empty input, or the dispatch error before admission.
+    pub async fn submit(
+        &self,
+        messages: Vec<IggyMessage>,
+        partitioning: Partitioning,
+    ) -> Result<DeliveryReceipt, IggyError> {
+        let dispatcher = self
+            .dispatcher
+            .as_ref()
+            .ok_or(IggyError::InvalidConfiguration)?;
+        if self.core.partitioner.is_some() {
+            return Err(IggyError::InvalidConfiguration);
+        }
+        if messages.is_empty() {
+            return Err(IggyError::InvalidMessagesCount);
+        }
+        let stream = Arc::clone(&self.core.stream_id);
+        let topic = Arc::clone(&self.core.topic_id);
+        let lineage = self.core.client.read().await.operation_lineage().await;
+        with_binary_lineage(lineage, async {
+            let order = self.core.topic_order(&stream, &topic).await?;
+            let (submission, receipt) = Submission::new(messages.len());
+            dispatcher
+                .dispatch_in_order_of(
+                    order,
+                    messages,
+                    stream,
+                    topic,
+                    Some(Arc::new(partitioning)),
+                    Some(submission),
+                )
+                .await?;
+            Ok(receipt)
+        })
+        .await
+    }
+
     /// Sends `messages` to any stream and topic, not only the pair this producer was built for.
     ///
     /// The target has to exist, since [`init()`](Self::init) only creates the producer's own stream
@@ -1711,9 +1759,16 @@ impl IggyProducer {
             match &self.dispatcher {
                 Some(disp) => {
                     let topic_order = self.core.topic_order(&stream, &topic).await?;
-                    disp.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
-                        .await
-                        .map(|()| no_confirmations())
+                    disp.dispatch_in_order_of(
+                        topic_order,
+                        messages,
+                        stream,
+                        topic,
+                        partitioning,
+                        None,
+                    )
+                    .await
+                    .map(|()| no_confirmations())
                 }
                 None => {
                     self.core

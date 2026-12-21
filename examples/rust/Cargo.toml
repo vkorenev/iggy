@@ -42,6 +42,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [[example]]
+name = "delivery-receipts"
+path = "src/delivery_receipts.rs"
+
+[[example]]
 name = "getting-started-consumer"
 path = "src/getting-started/consumer/main.rs"
 

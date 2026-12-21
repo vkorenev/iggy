@@ -111,7 +111,23 @@ Stop all senders, then call `producer.shutdown().await` to drain background queu
 
 ### Send confirmations
 
-Every send method returns a `SendMessagesResponse` carrying the commit confirmations of the chunks the send was split into. The list is **empty** whenever the server sends no confirmation payload, and always for a `background` producer, which hands the messages to a dispatcher and returns before the send happens. Branch on `confirmations.is_empty()` instead of indexing. A retried chunk may already have been committed by an earlier attempt, so a confirmation offset does not imply uniqueness. Direct-send completion follows the topic's [durability policy](/docs/server/durability).
+The `send`, `send_one`, `send_with_partitioning` and `send_to` methods return a `SendMessagesResponse` carrying the commit confirmations of the chunks the send was split into. The list is **empty** whenever the server sends no confirmation payload, and always for a `background` producer, which hands the messages to a dispatcher and returns before the send happens. Branch on `confirmations.is_empty()` instead of indexing. A retried chunk may already have been committed by an earlier attempt, so a confirmation offset does not imply uniqueness. Direct-send completion follows the topic's [durability policy](/docs/server/durability).
+
+### Experimental background delivery receipts
+
+Use `submit` with a nonempty batch and one explicit partitioning strategy on a background producer without a custom partitioner.
+
+```rust
+let first = producer.submit(vec![a1, a2], Partitioning::messages_key_str("A")?).await?;
+let second = producer.submit(vec![b1], Partitioning::messages_key_str("B")?).await?;
+let (first_result, second_result) = tokio::join!(first, second);
+```
+
+The first await waits for queue space and admission. Awaiting the receipt returns `Result<SendMessagesResponse, IggyError>`, the same type as a direct send. The confirmation reports the first offset of that submission, even if the worker merged several submissions. A successful write without offsets returns an empty confirmation list. Dropping a receipt leaves the write running. Stop submitting before shutdown. You can await remaining receipts after shutdown.
+
+A receipt returns only its own failed messages in `IggyError::ProducerSendFailed`. The error callback still sees failed batches. Merged submissions can share one uncertain operation ID. Avoid retrying the same operation through both paths. A lost receipt sender returns `IggyError::BackgroundWorkerDisconnected` and the write may have committed.
+
+Run `cargo run -p iggy_examples --example delivery-receipts` against a local server with default credentials.
 
 ## Consumer
 
