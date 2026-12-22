@@ -240,16 +240,22 @@ impl ShardMessageWithPermit {
         self
     }
 
-    /// Whether one request can carry both batches, whatever their size.
+    /// Whether one request can carry both batches once they have the same target, whatever their
+    /// size and partitioning.
     fn shares_request_with(&self, next: &Self) -> bool {
         self.lineage == next.lineage
             && self.transforms == next.transforms
-            && Shard::same_destination(&self.inner, &next.inner)
+            // A write fails for good once one of its batches ran out of reroutes.
+            && self.reroutes == next.reroutes
+            && self.inner.stream == next.inner.stream
+            && self.inner.topic == next.inner.topic
     }
 
-    /// Whether `next` can join this batch, which one permit count has to cover.
+    /// Whether `next` can join this batch before their target is known. One permit count has to
+    /// cover both.
     fn merges_with(&self, next: &Self) -> bool {
         self.shares_request_with(next)
+            && self.inner.partitioning == next.inner.partitioning
             && self
                 .size_bytes
                 .checked_add(next.size_bytes)
@@ -285,7 +291,7 @@ impl ShardMessageWithPermit {
 /// one batch at a time per partition of a topic and different partitions concurrently, so a
 /// partition that answers late holds up only its own batches. The batches that wait for a
 /// partition are merged into one write of up to [`batch_size`](BackgroundConfig::batch_size)
-/// bytes when they share a destination. A batch without a known partition is written alone in its
+/// bytes, also when their keys differ. A batch without a known partition is written alone in its
 /// topic, and a batch whose lookup fails is reported to the error callback without a write.
 ///
 /// When the partition of a write is gone, the task asks
@@ -450,12 +456,6 @@ impl Shard {
             error!("Failed to send_async: {e}");
             IggyError::BackgroundSendError
         })
-    }
-
-    fn same_destination(first: &ShardMessage, second: &ShardMessage) -> bool {
-        first.stream == second.stream
-            && first.topic == second.topic
-            && first.partitioning == second.partitioning
     }
 }
 

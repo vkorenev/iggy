@@ -642,6 +642,8 @@ async fn given_no_cached_route_when_a_worker_targets_batches_of_several_keys_sho
         .background(
             BackgroundConfig::builder()
                 .batch_length(4)
+                // Two of the keys share a partition, and zero writes them apart.
+                .batch_size(0)
                 .linger_time(IggyDuration::new_from_secs(60))
                 .build(),
         )

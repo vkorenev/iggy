@@ -18,7 +18,7 @@
 use super::{Numbered, Start, TopicLanes};
 use crate::clients::producer::SendTarget;
 use crate::clients::producer_sharding::{ShardMessage, ShardMessageWithPermit};
-use iggy_common::Identifier;
+use iggy_common::{Identifier, Partitioning};
 use std::sync::Arc;
 
 /// Where the model of a [`TopicLanes`] has a batch.
@@ -269,6 +269,29 @@ fn route(lanes: &mut TopicLanes, seq: u64, target: SendTarget) -> Vec<Start> {
     lanes.arrive(seq);
     lanes.targeted(numbered(seq), target);
     lanes.take_ready()
+}
+
+// A write fails for good once one of its batches ran out of reroutes.
+#[test]
+fn given_keys_of_one_partition_when_their_reroutes_differ_should_not_share_a_write() {
+    for (counts, writes) in [([1, 1], vec![vec![0, 1]]), ([2, 1], vec![vec![0], vec![1]])] {
+        let mut lanes = TopicLanes::default();
+        for (seq, (key, reroutes)) in (0..).zip(["a", "b"].into_iter().zip(counts)) {
+            let mut numbered = numbered(seq);
+            numbered.batch.inner.partitioning =
+                Some(Arc::new(Partitioning::messages_key_str(key).unwrap()));
+            numbered.batch.reroutes = reroutes;
+            lanes.arrive(seq);
+            lanes.targeted(numbered, keyed(0, 1));
+        }
+        let mut started = Vec::new();
+        while let Some(batches) = lanes.start(Start::Partition(0), u64::MAX) {
+            started.push(batches.iter().map(|batch| batch.seq).collect::<Vec<_>>());
+            lanes.finish(Start::Partition(0));
+        }
+        drop(lanes);
+        assert_eq!(started, writes);
+    }
 }
 
 /// The batches of the write that starts in `partition_id`.

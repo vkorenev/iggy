@@ -157,8 +157,8 @@ impl TopicLanes {
     }
 
     /// Starts the write of `start`, or returns `None` when its batches moved on since it became
-    /// ready. The batches behind the first one join its write while they share its destination,
-    /// up to `merge_bytes_max` bytes.
+    /// ready. The batches behind the first one join its write while they share its target,
+    /// whatever their keys, up to `merge_bytes_max` bytes.
     pub(super) fn start(&mut self, start: Start, merge_bytes_max: u64) -> Option<Vec<Numbered>> {
         let partition_id = match start {
             Start::Partition(partition_id) => partition_id,

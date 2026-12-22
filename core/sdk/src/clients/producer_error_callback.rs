@@ -83,6 +83,10 @@ pub struct ErrorCtx {
     /// [`Self::topic`].
     pub topic_name: String,
     /// Per-send partitioning override, or `None` when the producer configuration was used.
+    ///
+    /// A failed write can merge sends with different keys of one partition. This is the
+    /// partitioning of the first send, so the later [`messages`](Self::messages) can have other
+    /// keys.
     pub partitioning: Option<Arc<Partitioning>>,
     /// Unconfirmed tail of the send, see [`ErrorCtx`] for what resending it means.
     pub messages: Arc<Vec<IggyMessage>>,

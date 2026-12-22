@@ -124,7 +124,8 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
     }
 
     /// Sends `batch` to `partition_id`, which [`target_partition`](Self::target_partition) named
-    /// for it. The default sends its messages with [`Partitioning::partition_id`].
+    /// for it. The default sends its messages with [`Partitioning::partition_id`]. A batch can
+    /// merge sends with different keys, and `partitioning` is the one of the first send.
     ///
     /// # Errors
     ///
@@ -1216,7 +1217,8 @@ fn write_retry_pause(retry: u32) -> Duration {
 /// and flushing them when one of three limits is hit: [`BackgroundConfig::batch_length`] queued
 /// sends, [`BackgroundConfig::batch_size`] bytes, or [`BackgroundConfig::linger_time`] since the
 /// first of them was buffered. Adjacent buffered sends that share a stream, topic, and partitioning
-/// are merged into one request. A worker writes the requests of one partition one at a time and
+/// are merged into one request, and so are the sends that wait for one partition, also when their
+/// keys differ. A worker writes the requests of one partition one at a time and
 /// those of different partitions independently, so a partition that answers late, for example
 /// because its primary runs on an overloaded node, holds up only the batches that go to it. A
 /// batch with [`Partitioning::balanced()`] goes to the next partition without a write in flight.

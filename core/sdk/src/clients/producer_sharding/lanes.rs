@@ -408,7 +408,7 @@ async fn target_of<C: ProducerCoreBackend>(
     .await
 }
 
-/// Writes batches of one destination in one request, and reports a failure to the error callback.
+/// Writes batches of one target in one request, and reports a failure to the error callback.
 /// Each batch keeps its byte-budget permits until the write returns. Batches whose partition is
 /// gone come back instead.
 async fn write<C: ProducerCoreBackend>(

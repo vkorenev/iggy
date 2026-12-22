@@ -437,6 +437,104 @@ async fn given_batches_waiting_for_a_partition_when_its_write_returns_should_mer
     );
 }
 
+// The keys `a` and `c` map to partition 1 of 2, and `b` maps to partition 0.
+#[tokio::test]
+async fn given_interleaved_keys_of_one_partition_when_its_write_returns_should_merge_them_in_order()
+{
+    let backend = Arc::new(GatedBackend::new(2, &[1]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+
+    send(&shard, "0", Some(key("a"))).await;
+    wait_for(&backend, "start p1 0").await;
+    let first = track(&shard, "1", key("a")).await;
+    let other = track(&shard, "2", key("b")).await;
+    let second = track(&shard, "3", key("c")).await;
+    let third = track(&shard, "4", key("a")).await;
+    wait_for(&backend, "end p0 2").await;
+    wait_for_asks(&backend, 5).await;
+    for _ in 0..4 {
+        backend.release(1);
+    }
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(
+        backend.events(),
+        [
+            "start p1 0",
+            "start p0 2",
+            "end p0 2",
+            "end p1 0",
+            "start p1 134",
+            "end p1 134"
+        ]
+    );
+    for (receipt, partition_id, base_offset) in [
+        (first, 1, 100),
+        (second, 1, 101),
+        (third, 1, 102),
+        (other, 0, 100),
+    ] {
+        let confirmation = &receipt.await.unwrap().confirmations[0];
+        assert_eq!(confirmation.partition_id, partition_id);
+        assert_eq!(confirmation.base_offset, base_offset);
+    }
+}
+
+#[tokio::test]
+async fn given_an_explicit_batch_between_keys_of_its_partition_when_it_frees_should_write_each_in_order()
+ {
+    let backend = Arc::new(GatedBackend::new(2, &[1]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+
+    send(&shard, "0", Some(key("a"))).await;
+    wait_for(&backend, "start p1 0").await;
+    send(&shard, "1", Some(key("a"))).await;
+    send(&shard, "2", Some(Partitioning::partition_id(1))).await;
+    send(&shard, "3", Some(key("c"))).await;
+    wait_for_asks(&backend, 4).await;
+    for _ in 0..4 {
+        backend.release(1);
+    }
+    stop(shard, &stop_tx).await;
+
+    let written: Vec<_> = backend
+        .events()
+        .into_iter()
+        .filter(|event| event.starts_with("end"))
+        .collect();
+    assert_eq!(written, ["end p1 0", "end p1 1", "end p1 2", "end p1 3"]);
+}
+
+// The keys `c` and `h` map to partition 4 of 5, and to partitions 1 and 0 of 2.
+#[tokio::test]
+async fn given_merged_keys_whose_partition_is_gone_when_they_map_apart_should_move_each_to_its_own()
+{
+    let backend = Arc::new(GatedBackend::new(5, &[4]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+
+    send(&shard, "0", Some(key("c"))).await;
+    wait_for(&backend, "start p4 0").await;
+    let first = track(&shard, "1", key("c")).await;
+    let second = track(&shard, "2", key("h")).await;
+    let third = track(&shard, "3", key("c")).await;
+    wait_for_asks(&backend, 4).await;
+    backend.release(4);
+    wait_for(&backend, "start p4 123").await;
+    backend.existing.store(2, Ordering::SeqCst);
+    backend.recount.store(2, Ordering::SeqCst);
+    backend.release(4);
+    wait_for(&backend, "end p1 13").await;
+    wait_for(&backend, "end p0 2").await;
+    stop(shard, &stop_tx).await;
+
+    for (receipt, partition_id, base_offset) in [(first, 1, 100), (second, 0, 100), (third, 1, 101)]
+    {
+        let confirmation = &receipt.await.unwrap().confirmations[0];
+        assert_eq!(confirmation.partition_id, partition_id);
+        assert_eq!(confirmation.base_offset, base_offset);
+    }
+}
+
 #[tokio::test]
 async fn given_a_picked_partition_with_a_write_in_flight_when_a_batch_has_no_partition_should_pick_another()
  {
