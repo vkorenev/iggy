@@ -139,6 +139,8 @@ impl ProducerCoreBackend for GatedBackend {
         partitioning: Option<Arc<Partitioning>>,
     ) -> Result<SendTarget, IggyError> {
         self.asks.fetch_add(1, Ordering::SeqCst);
+        // The locks and timers of a real lookup take from the budget of the task too.
+        tokio::task::consume_budget().await;
         let Some(partitioning) = partitioning.as_deref() else {
             return Ok(SendTarget::Picked {
                 partition_id: self.cursor.fetch_add(1, Ordering::SeqCst) % self.partitions,
@@ -285,6 +287,14 @@ fn worker_with_slots(
         .max_buffer_size(IggyByteSize::from(0))
         .max_in_flight(0)
         .build();
+    worker_with_config(backend, config, slots)
+}
+
+fn worker_with_config(
+    backend: &Arc<GatedBackend>,
+    config: BackgroundConfig,
+    slots: usize,
+) -> (Shard, broadcast::Sender<()>, flume::Receiver<ErrorCtx>) {
     let (stop_tx, stop_rx) = broadcast::channel(1);
     let (failures, failed) = flume::unbounded();
     let shard = Shard::new(
@@ -657,6 +667,48 @@ async fn given_a_slow_target_lookup_when_a_write_ends_should_start_the_batch_beh
     backend.lookup_gate.add_permits(1);
     stop(shard, &stop_tx).await;
     assert_eq!(backend.events().last().unwrap(), "end p1 k");
+}
+
+#[tokio::test]
+async fn given_more_lookups_than_the_task_budget_when_none_waits_should_share_one_write() {
+    // Tokio lets a task do 128 operations before it has to yield.
+    const BATCHES: usize = 200;
+    let backend = Arc::new(GatedBackend::new(1, &[]));
+    let config = BackgroundConfig::builder()
+        .batch_length(BATCHES)
+        .linger_time(IggyDuration::new_from_secs(60))
+        .build();
+    let (shard, stop_tx, _failed) = worker_with_config(&backend, config, Semaphore::MAX_PERMITS);
+
+    for number in 0..BATCHES {
+        send(&shard, "x", Some(key(&number.to_string()))).await;
+    }
+    stop(shard, &stop_tx).await;
+
+    let payloads = "x".repeat(BATCHES);
+    assert_eq!(
+        backend.events(),
+        [format!("start p0 {payloads}"), format!("end p0 {payloads}")]
+    );
+}
+
+#[tokio::test]
+async fn given_a_lookup_that_waits_when_a_later_one_does_not_should_write_both_in_order() {
+    let backend = Arc::new(GatedBackend::new(1, &[]));
+    let (shard, stop_tx) = worker(&backend, 1024 * 1024);
+
+    send(&shard, "a", Some(key("slow"))).await;
+    send(&shard, "b", Some(key("b"))).await;
+    send_to(&shard, 2, "c", Some(key("b"))).await;
+    wait_for(&backend, "end t2p0 c").await;
+    backend.lookup_gate.add_permits(1);
+    wait_for(&backend, "end p0 ab").await;
+    stop(shard, &stop_tx).await;
+
+    assert_eq!(
+        backend.events(),
+        ["start t2p0 c", "end t2p0 c", "start p0 ab", "end p0 ab"]
+    );
 }
 
 #[tokio::test]

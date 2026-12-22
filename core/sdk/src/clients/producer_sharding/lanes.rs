@@ -30,8 +30,9 @@ use iggy_common::{IggyError, with_binary_lineage};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::{Arc, Weak};
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::unconstrained;
 use topic::{Numbered, Refusals, Start, TopicLanes};
 use tracing::error;
 
@@ -58,6 +59,9 @@ pub(super) struct PartitionLanes<C> {
     /// The wait for a slot while `ready` has a write and no slot is free. The batches stay in
     /// their lanes meanwhile, so they count as queued and can still merge.
     slot: Option<BoxFuture<'static, Option<OwnedSemaphorePermit>>>,
+    /// The lookups that ended without a wait, as those with a cached route do.
+    targeted: VecDeque<Targeted>,
+    /// The lookups that wait.
     lookups: FuturesUnordered<BoxFuture<'static, Targeted>>,
     writes: FuturesUnordered<BoxFuture<'static, Written>>,
     queued: usize,
@@ -126,6 +130,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             idle_refusals: HashMap::new(),
             ready: VecDeque::new(),
             slot: None,
+            targeted: VecDeque::new(),
             lookups: FuturesUnordered::new(),
             writes: FuturesUnordered::new(),
             queued: 0,
@@ -141,7 +146,10 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
 
     /// Whether [`Self::next_event`] has something to wait for.
     pub(super) fn pending(&self) -> bool {
-        !self.lookups.is_empty() || !self.writes.is_empty() || self.slot.is_some()
+        !self.targeted.is_empty()
+            || !self.lookups.is_empty()
+            || !self.writes.is_empty()
+            || self.slot.is_some()
     }
 
     /// Asks the backend where each batch goes. The batches of a topic keep the order of
@@ -171,6 +179,9 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     /// The next of the events that the worker waits for, or `None` when it waits for none.
     pub(super) async fn next_event(&mut self) -> Option<Event> {
         poll_fn(|context| {
+            if let Some(targeted) = self.targeted.pop_front() {
+                return Poll::Ready(Some(Event::Targeted(Box::new(targeted))));
+            }
             if let Poll::Ready(Some(targeted)) = self.lookups.poll_next_unpin(context) {
                 return Poll::Ready(Some(Event::Targeted(Box::new(targeted))));
             }
@@ -196,10 +207,13 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     pub(super) async fn handle(&mut self, event: Event) {
         match event {
             Event::Targeted(targeted) => {
-                self.targeted(*targeted).await;
+                self.take_target(*targeted).await;
                 // Batches whose targets are known together can share a write.
+                while let Some(next) = self.targeted.pop_front() {
+                    self.take_target(next).await;
+                }
                 while let Some(Some(next)) = self.lookups.next().now_or_never() {
-                    self.targeted(next).await;
+                    self.take_target(next).await;
                 }
             }
             Event::Written(written) => self.written(written).await,
@@ -218,7 +232,7 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         }
     }
 
-    async fn targeted(&mut self, targeted: Targeted) {
+    async fn take_target(&mut self, targeted: Targeted) {
         let Targeted {
             topic,
             mut numbered,
@@ -366,9 +380,12 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
         }
     }
 
-    fn look_up(&self, topic: Arc<Destination>, mut numbered: Numbered, lookup: Lookup) {
+    fn look_up(&mut self, topic: Arc<Destination>, mut numbered: Numbered, lookup: Lookup) {
         let core = Arc::clone(&self.core);
-        self.lookups.push(Box::pin(async move {
+        // The locks of a lookup take from the Tokio budget of the worker. Without budget, a
+        // lookup that waits for nothing is pending too, and each turn of the worker polls all of
+        // them again. The worker queue bounds the lookups of one turn instead.
+        let mut target = Box::pin(unconstrained(async move {
             let target = match target_of(&*core, &numbered.batch, lookup).await {
                 Ok(target) => Ok(target),
                 Err(error) => Err(fail_unsent(&*core, &mut numbered.batch, error).await),
@@ -379,6 +396,14 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                 target,
             }
         }));
+        // `lookups` polls a pending one again with a waker of its own.
+        match target
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(targeted) => self.targeted.push_back(targeted),
+            Poll::Pending => self.lookups.push(target),
+        }
     }
 }
 
