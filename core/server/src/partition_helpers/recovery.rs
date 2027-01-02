@@ -16,6 +16,7 @@
 // under the License.
 
 use partitions::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
+use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::ObjectPrefix;
 use partitions::state_transfer::ReceiptFrontier;
 use std::io;
@@ -29,7 +30,7 @@ use journal::PartitionPrepareJournal;
 use journal::durable_storage::DurableStorage;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use metadata::stm::stream::Partition;
+use metadata::stm::stream::{Partition, Streams};
 use partitions::{
     ChainLoss, ConsumerBarrier, IggyPartition, LocalFront, PartitionPersistence, PartitionsConfig,
     StoreView, WalRecoveryEvidence, WalStorage, chain_loss, clamp_consumer_offsets_with_storage,
@@ -39,6 +40,7 @@ use partitions::{
 };
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::sharding::IggyNamespace;
+use tracing::warn;
 
 use super::{
     GroupPlacement, RecoveredPartitionWal, keeps_chain, open_partition_persistence,
@@ -60,6 +62,8 @@ pub struct LocalPartitionBoot<'a> {
     pub namespace: IggyNamespace,
     /// Committed creation revision and view, before any recovery side effects.
     pub metadata: &'a Partition,
+    /// Published level for this incarnation before its first local checkpoint.
+    pub release_floor: Option<PartitionReleaseFloor>,
     /// The local node in the committed placement.
     pub node: u8,
     /// Committed membership and any move that still needs a WAL certificate.
@@ -73,6 +77,23 @@ pub struct LocalPartitionBoot<'a> {
 }
 
 impl LocalPartitionBoot<'_> {
+    /// Read the published floor for the copy being loaded without holding
+    /// the metadata read guard across recovery I/O.
+    #[must_use]
+    pub fn published_floor(
+        streams: &Streams,
+        namespace: IggyNamespace,
+        metadata: &Partition,
+    ) -> Option<PartitionReleaseFloor> {
+        streams.read(|state| {
+            shard::published_partition_release_floor(
+                &state.cluster.activation,
+                namespace.inner(),
+                metadata.created_revision,
+            )
+        })
+    }
+
     /// Roll back an interrupted install before examining the live copy.
     /// With neither a marker nor a WAL the copy needs a fresh build.
     ///
@@ -82,9 +103,21 @@ impl LocalPartitionBoot<'_> {
     pub async fn open_wal(
         &self,
         bus: &impl MessageBus,
-        committed_frontier: u64,
+        recovered: Option<&VsrState>,
     ) -> Result<Option<RecoveredPartitionWal>, ServerError> {
         let directory = self.directory();
+        if let Err(error) =
+            partitions::sweep_removing_partition_dir_with_storage(self.storage, &directory).await
+        {
+            tracing::warn!(
+                stream_id = self.namespace.stream_id(),
+                topic_id = self.namespace.topic_id(),
+                partition_id = self.namespace.partition_id(),
+                partition_dir = %directory,
+                %error,
+                "failed to sweep leftover .removing partition directory; continuing boot"
+            );
+        }
         recover_install(self.storage, &directory).await?;
         let wal = self.wal_directory(&directory);
         let revision_error = |source| ServerError::PartitionCreatedRevisionIo {
@@ -124,7 +157,7 @@ impl LocalPartitionBoot<'_> {
                 .is_none_or(|head| head == 0);
         self.check_chain_history(&directory, unbuilt_learner)
             .await?;
-        self.open_verified_wal(&directory, &wal, bus, committed_frontier)
+        self.open_verified_wal(&directory, &wal, bus, recovered)
             .await
             .map(Some)
     }
@@ -161,9 +194,11 @@ impl LocalPartitionBoot<'_> {
         directory: &str,
         wal: &Path,
         bus: &impl MessageBus,
-        committed_frontier: u64,
+        recovered_state: Option<&VsrState>,
     ) -> Result<RecoveredPartitionWal, ServerError> {
         let wal_error = |source| prepare_wal_error(directory, self.namespace, wal, source);
+        let committed_frontier = recovered_state.map_or(0, |state| state.offset_frontier);
+        let durable_commit = recovered_state.map_or(0, |state| state.commit_max);
         let evidence = WalRecoveryEvidence::read_with_storage(
             self.storage,
             directory,
@@ -208,7 +243,12 @@ impl LocalPartitionBoot<'_> {
         )
         .await
         .map_err(wal_error)?;
-        if let Some(log_view) = recovered.0.certified_log_view()
+        let certified_view = recovered.0.recovery_certified_view(
+            &recovered.1,
+            self.placement.replica_count(),
+            durable_commit,
+        );
+        if let Some(log_view) = certified_view
             && log_view != 0
             && log_view < self.metadata.created_view
         {
@@ -289,6 +329,7 @@ impl LocalPartitionBoot<'_> {
             }
             _ => false,
         };
+        partition.note_committed_truncation(self.metadata.delete_watermark());
         ensure_initial_segment_with_storage(
             self.storage,
             partition,
@@ -298,14 +339,15 @@ impl LocalPartitionBoot<'_> {
             None,
         )
         .await?;
+        // A learner cannot commit before its transfer, so it has nothing to
+        // checkpoint or re-anchor.
         if peer_end.is_none()
             && partition.consensus().replica_count() == 1
-            && !partition.durability().is_persisted()
+            && !partition.consensus().is_learner()
         {
-            partition
-                .reanchor_to_offset_frontier(self.config)
+            self.checkpoint_singleton(partition)
                 .await
-                .map_err(reanchor_load_error)?;
+                .inspect_err(|_| partition.stats.zero_out_all())?;
         }
         // The ceiling must see replayed data and the re-anchored reservation.
         match peer_end {
@@ -328,6 +370,32 @@ impl LocalPartitionBoot<'_> {
             replayed,
             chain_started,
         })
+    }
+
+    async fn checkpoint_singleton<B: MessageBus, SB: SuperblockStore>(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+    ) -> Result<(), ServerError> {
+        // Only a zero checkpoint can inherit a published level. Both paths
+        // below can write the first checkpoint before the mount check.
+        if let Some(floor @ PartitionReleaseFloor::Initialized(_)) = self.release_floor {
+            partition.enforce_release_floor(floor);
+        }
+        if !partition.durability().is_persisted() {
+            return partition
+                .reanchor_to_offset_frontier(self.config)
+                .await
+                .map_err(reanchor_load_error);
+        }
+        if !partition.requires_state_transfer()
+            && !partition.checkpoint_recovered_tail(self.config).await?
+        {
+            warn!(
+                namespace_raw = self.namespace.inner(),
+                "deferred the recovered WAL checkpoint to the shard"
+            );
+        }
+        Ok(())
     }
 
     async fn restore_checkpoint<B: MessageBus, SB: SuperblockStore>(
@@ -359,7 +427,7 @@ impl LocalPartitionBoot<'_> {
         unbuilt_learner: bool,
     ) -> Result<(), ServerError> {
         if keeps_chain(self.runtime)
-            && !self.first_initialization
+            && (!self.first_initialization || self.wal_proves_history(directory).await?)
             && !unbuilt_learner
             && holds_neither_chain_nor_log_with_storage(self.storage, self.config, self.namespace)
                 .await?
@@ -393,6 +461,15 @@ impl LocalPartitionBoot<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn wal_proves_history(&self, directory: &str) -> Result<bool, ServerError> {
+        let wal_dir = self.wal_directory(directory);
+        let head =
+            journal::PartitionPrepareJournal::published_head_with_storage(self.storage, &wal_dir)
+                .await
+                .map_err(|source| prepare_wal_error(directory, self.namespace, &wal_dir, source))?;
+        Ok(head.is_some_and(|head| head > 0))
     }
 
     fn directory(&self) -> String {

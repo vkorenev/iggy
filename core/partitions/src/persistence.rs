@@ -27,8 +27,7 @@ use iggy_common::{ConsumerKind, IggyError};
 use journal::PartitionPrepareJournal;
 use journal::durable_storage::{DurableFile, DurableStorage};
 use journal::partition_journal::{
-    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentBodies, SegmentPosition,
-    SegmentReference, WalOpenOptions,
+    PARTITION_WAL_BYTES_MAX, SegmentBodies, SegmentPosition, SegmentReference, WalOpenOptions,
 };
 use server_common::Message;
 use server_common::iobuf::Frozen;
@@ -46,7 +45,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 mod recovery;
-use recovery::{cached_data_files, merge_recovered_logs};
+use recovery::{cached_data_files, checkpoint_bytes, merge_recovered_logs, prepare_header};
 
 // Group commit bounds, not throughput bounds. Every prepare in a group is
 // already queued and waiting, so widening the group moves work off the barrier
@@ -125,6 +124,23 @@ impl<S: DurableStorage> Logs<S> {
         self.each()
             .map(PartitionPrepareJournal::certified_log_view)
             .try_fold(u32::MAX, |lowest, view| view.map(|view| lowest.min(view)))
+    }
+
+    /// Every op up to `through` is certified in at least `view`: bounded by
+    /// the first uncertified op in either log, as [`Self::durable_head`] is.
+    fn certified_prefix(&self) -> Option<(u32, u64)> {
+        let mut lowest_view = u32::MAX;
+        let mut limit = self.written_head();
+        for journal in self.each() {
+            let (view, through) = journal.certified_prefix()?;
+            lowest_view = lowest_view.min(view);
+            if journal.certified_log_view().is_none()
+                && let Some(uncertified) = journal.first_op_above(through)
+            {
+                limit = limit.min(uncertified.saturating_sub(1));
+            }
+        }
+        Some((lowest_view, limit))
     }
 
     fn size_bytes(&self) -> u64 {
@@ -291,6 +307,8 @@ pub struct PersistenceMetrics {
     pub completed_checkpoints: u64,
     /// Failures that fenced the WAL.
     pub failed_writes: u64,
+    /// Requests refused by the primary's WAL admission check.
+    pub backpressure_refusals: u64,
 }
 
 /// What the writer calls after it publishes progress, and after a failure
@@ -418,6 +436,7 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     seal_commit_op: Cell<u64>,
     checkpoint_checksum: Cell<Option<u128>>,
     certified_log_view: Cell<Option<u32>>,
+    certified_prefix: Cell<Option<(u32, u64)>>,
     requested_log_view: Cell<Option<(u32, u64, u128)>>,
     checkpoint_requested: Cell<u64>,
     checkpoint_running: Cell<bool>,
@@ -458,6 +477,7 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     group_commit_waits: Cell<u64>,
     completed_checkpoints: Cell<u64>,
     failed_writes: Cell<u64>,
+    backpressure_refusals: Cell<u64>,
     /// Fails a checkpoint after the data log published it and before the
     /// state-machine log did, as a crash between the two would leave them.
     #[cfg(test)]
@@ -854,6 +874,7 @@ enum Mutation<S: DurableStorage> {
 #[derive(Clone, Copy)]
 struct SegmentCheckpoint {
     position: Option<SegmentPosition>,
+    tail_next_offset: Option<u64>,
     full: bool,
     reserved: bool,
 }
@@ -1072,6 +1093,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         let head = accepted.head();
         let checkpoint_checksum = journal.checkpoint_checksum();
         let certified_log_view = logs.certified_log_view();
+        let certified_prefix = logs.certified_prefix();
         let retained_bytes = logs.retained_bytes();
         let reload_bytes = logs.reload_bytes();
         let segment_references = journal.written_segment_references(0).collect();
@@ -1090,6 +1112,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             seal_commit_op: Cell::new(journal.seal_commit_op()),
             checkpoint_checksum: Cell::new(checkpoint_checksum),
             certified_log_view: Cell::new(certified_log_view),
+            certified_prefix: Cell::new(certified_prefix),
             requested_log_view: Cell::new(None),
             checkpoint_requested: Cell::new(checkpoint),
             checkpoint_running: Cell::new(false),
@@ -1135,6 +1158,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             group_commit_waits: Cell::new(0),
             completed_checkpoints: Cell::new(0),
             failed_writes: Cell::new(0),
+            backpressure_refusals: Cell::new(0),
             #[cfg(test)]
             stop_between_checkpoints: Cell::new(false),
         });
@@ -1177,6 +1201,12 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     /// certificate covers the log.
     pub const fn certified_log_view(&self) -> Option<u32> {
         self.certified_log_view.get()
+    }
+
+    /// The `(view, through_op)` prefix certificate preserved across a view
+    /// truncation or higher-view append.
+    pub const fn certified_prefix(&self) -> Option<(u32, u64)> {
+        self.certified_prefix.get()
     }
 
     pub(crate) fn certify_log_view(&self, view: u32, op: u64, checksum: u128) -> bool {
@@ -1271,6 +1301,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.segment_checkpoint.get().position
     }
 
+    /// The written message cursor, also available while the writer owns the WAL.
+    pub(crate) const fn segment_tail_next_offset(&self) -> Option<u64> {
+        self.segment_checkpoint.get().tail_next_offset
+    }
+
     /// The append cursor of a WAL opened for recovery, before its writer starts.
     pub(crate) fn recovered_segment_tail(&self) -> Option<SegmentPosition> {
         self.journal.borrow().as_ref()?.data.segment_tail()
@@ -1292,9 +1327,10 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.segment_checkpoint.get().reserved
     }
 
-    const fn checkpoint_cursor(journal: &PartitionPrepareJournal<S>) -> SegmentCheckpoint {
+    fn checkpoint_cursor(journal: &PartitionPrepareJournal<S>) -> SegmentCheckpoint {
         SegmentCheckpoint {
             position: journal.segment_checkpoint(),
+            tail_next_offset: journal.segment_tail().map(|tail| tail.next_offset),
             full: journal.segment_checkpoint_is_full(),
             reserved: journal.segment_checkpoint_is_reserved(),
         }
@@ -1504,6 +1540,16 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.in_flight_bytes.report_to(reserve.cloned());
     }
 
+    /// Count admission decisions only. Repair and replication also probe capacity.
+    pub(crate) fn admit_request(&self, frame_bytes: usize) -> bool {
+        if self.has_capacity(frame_bytes) {
+            return true;
+        }
+        self.backpressure_refusals
+            .set(self.backpressure_refusals.get() + 1);
+        false
+    }
+
     pub(crate) fn has_capacity(&self, frame_bytes: usize) -> bool {
         let Ok(bytes) = journal::partition_journal::record_length(frame_bytes) else {
             return false;
@@ -1711,6 +1757,12 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.checkpoint_files(through_op, Vec::new(), Vec::new(), Vec::new());
     }
 
+    /// Whether a checkpoint through `through_op` would advance the requested
+    /// checkpoint frontier instead of being ignored.
+    pub(crate) const fn accepts_checkpoint(&self, through_op: u64) -> bool {
+        through_op > self.checkpoint_requested.get()
+    }
+
     /// Queue a checkpoint through `through_op` that first syncs `files`,
     /// `directories`, `barriers` and the retained offset file writers, unless
     /// a checkpoint through that op or a later one was requested already.
@@ -1798,6 +1850,10 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             dirty.set(true);
         }
         self.certified_log_view.set(None);
+        if let Some((view, through)) = self.certified_prefix.get() {
+            self.certified_prefix
+                .set(Some((view, through.min(from_op.saturating_sub(1)))));
+        }
         self.requested_log_view.set(None);
         let epoch = self.epoch.get().wrapping_add(1);
         self.epoch.set(epoch);
@@ -1920,6 +1976,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         *self.unreplayed_messages.borrow_mut() = Vec::new();
         self.offset_files.clear();
         self.certified_log_view.set(None);
+        self.certified_prefix.set(None);
         self.requested_log_view.set(None);
         self.checkpoint_requested.set(op);
         self.checkpoint_needed_through.set(op);
@@ -2005,6 +2062,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             group_commit_waits: self.group_commit_waits.replace(0),
             completed_checkpoints: self.completed_checkpoints.replace(0),
             failed_writes: self.failed_writes.replace(0),
+            backpressure_refusals: self.backpressure_refusals.replace(0),
         }
     }
 
@@ -2348,6 +2406,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             || certified_log_view != self.certified_log_view.get()
             || (journal.segment_checkpoint().is_some() && written_head != self.written_head.get());
         self.certified_log_view.set(certified_log_view);
+        self.certified_prefix.set(logs.certified_prefix());
         if self
             .requested_log_view
             .get()
@@ -2933,37 +2992,6 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             });
         }
     }
-}
-
-/// Budget fill that starts the next checkpoint: 3/8 to 5/8 of `capacity`.
-/// Spread so equally loaded partitions do not stall every shard at once, and
-/// drawn again at each checkpoint so no partition keeps a low mark. The top
-/// stays at least one maximum-size prepare below `capacity`, so an append that
-/// does not fit always finds a checkpoint due. Under about 171 MiB that lowers
-/// the top, to half at the minimum budget, and the draw narrows with it.
-fn checkpoint_bytes(capacity: u64, group: u64, checkpoint_op: u64) -> u64 {
-    // The minimum budget is two records of the largest prepare.
-    let largest_record = PARTITION_WAL_CAPACITY_MIN / 2;
-    let lowest = capacity / 8 * 3;
-    let highest = (capacity / 8 * 5).min(capacity.saturating_sub(largest_record));
-    let span = highest.saturating_sub(lowest) + 1;
-    lowest + splitmix64(splitmix64(group) ^ checkpoint_op) % span
-}
-
-/// Mixes every input bit, so nearby groups and ops get unrelated marks.
-const fn splitmix64(mut value: u64) -> u64 {
-    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
-}
-
-fn prepare_header(prepare: &Frozen<4096>) -> io::Result<&PrepareHeader> {
-    let bytes = prepare
-        .as_slice()
-        .get(..size_of::<PrepareHeader>())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short prepare"))?;
-    bytemuck::checked::try_from_bytes(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid prepare"))
 }
 
 #[cfg(test)]

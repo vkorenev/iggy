@@ -28,12 +28,19 @@
 //! close the gap.
 
 mod admission;
+mod cleaner_install;
+mod install_checkpoint;
+mod install_offsets;
 mod interruptions;
+mod late_repair_install;
 mod lifecycle;
 mod pressure;
 mod reuse;
 mod tiered;
+mod tiered_chain_sync;
+mod tiered_trim_guard;
 mod transfer;
+mod view_truncation_recovery;
 
 use super::*;
 use bytes::{Buf, Bytes};
@@ -110,6 +117,36 @@ const COMMITTED_MIN: u64 = 20;
 /// enough that the gap debounce fires only after produce stops, so the
 /// repair window closes at the last carried commit and lands fully resident.
 const STRAND_SENDS: usize = 3;
+
+pub fn send_with_retries(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+    tag: &str,
+    view_steps: u32,
+) {
+    for _ in 0..16 {
+        let primary = (0..view_steps)
+            .find_map(|_| {
+                sim.step();
+                sim.primary_index(namespace)
+            })
+            .expect("a primary is elected");
+        sim.discover_partition_contexts(client);
+        let request = client.send_messages(namespace, &[Bytes::from(tag.to_owned())]);
+        let request_id = request.header().request;
+        sim.submit_request(client.client_id(), primary, request.into_generic());
+        if let Some(reply) = (0..500).find_map(|_| {
+            sim.step()
+                .into_iter()
+                .find(|reply| reply.header().request == request_id)
+        }) && reply.header().status == 0
+        {
+            return;
+        }
+    }
+    panic!("send {tag} did not commit");
+}
 
 /// Quiet budget for the walk-starvation test: debounce, repair stream, then
 /// the drain, kept under `NORMAL_HEARTBEAT_TICKS` so an election cannot be
@@ -300,11 +337,6 @@ pub fn sized_cluster(
 }
 
 fn cluster_network(seed: u64, replica_count: u8) -> PacketSimulatorOptions {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     PacketSimulatorOptions {
         node_count: replica_count,
         client_count: 1,
@@ -1797,11 +1829,6 @@ fn given_healthy_pipelined_traffic_when_no_gap_exists_should_not_arm_repair() {
     // first chain hop while the last replica loses it for good, which is the
     // very fault the sibling tests inject -- it would then be repaired here,
     // correctly, and this assertion would fire on a healthy driver.
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let replica_count: u8 = 2;
     let mut sim = Simulator::new(
         replica_count as usize,
